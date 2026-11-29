@@ -1306,6 +1306,7 @@ def render_logbook_app():
         * Select **Logbook**.
         * At the top, choose a date range starting from your very first flight and click **Find Report**.
         * Go to the third row, click **Export as**, and choose **CSV (Excel)**.
+        * Upload that file below and wait 5-10 sec.
         """)
 
     st.info(
