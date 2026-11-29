@@ -1302,7 +1302,7 @@ def render_logbook_app():
 
     with st.expander("ℹ️ How to export your CSV from FlightLogger", expanded=True):
         st.markdown("""
-        * Tap your profile photo in the top-right corner.
+        * Open **Flightlogger** and tap your profile photo in the top-right corner.
         * Select **Logbook**.
         * At the top, choose a date range starting from your very first flight and click **Find Report**.
         * Go to the third row, click **Export as**, and choose **CSV (Excel)**.
