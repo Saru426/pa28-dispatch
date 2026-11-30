@@ -464,7 +464,6 @@ def generate_dispatch_sheet(wb_data, perf_data, env_data):
         return None
 
     draw = ImageDraw.Draw(img)
-    # Increased font sizes for high resolution template clarity
     font_data = get_font(65)
     font_large = get_font(65)
     color = (0, 0, 0)
@@ -712,7 +711,6 @@ def render_dispatch_app():
             
             if final_img:
                 buf = io.BytesIO()
-                # Explicit 300 DPI resolution parameter prevents micro-scaling when printing PDF
                 final_img.convert("RGB").save(buf, format="PDF", resolution=300.0)
 
                 b1, b2 = st.columns(2)
@@ -945,16 +943,31 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
                 f"Zulu {dt_off_zulu.strftime('%d/%m/%Y')} ({ac_reg}): Callsign '{actor_code}' not in instructor roster; kept as-is."
             )
 
+        # Check for combined DUAL/SOLO lesson remarks or separate CSV columns
+        has_dual_solo_split = bool(
+            re.search(r"\bDUAL\s*/\s*SOLO\b|\bSOLO\s*/\s*DUAL\b", remarks.upper())
+        )
+        dual_col_m = parse_time_flex(first_present_col(row, ["dual", "dual_time", "instruction_received"], 0))
+        solo_col_m = parse_time_flex(first_present_col(row, ["solo", "solo_time"], 0))
+
         is_checkride = (
             ("Lesson 32" in remarks and "STAGE CHECK" in remarks.upper())
             or ("Lesson 25" in remarks and "FINAL STAGE CHECK" in remarks.upper())
             or ("Lesson 60" in remarks and "FINAL STAGE CHECK" in remarks.upper())
         )
         is_solo = (
-            flight_type_val.lower() == "solo"
-            or actor_code == "AI_ICP025_SINGS"
-            or ("SOLO" in remarks.upper() and not is_checkride)
+            not has_dual_solo_split
+            and (
+                flight_type_val.lower() == "solo"
+                or actor_code == "AI_ICP025_SINGS"
+                or ("SOLO" in remarks.upper() and not is_checkride)
+            )
         )
+
+        if has_dual_solo_split and dual_col_m == 0 and solo_col_m == 0:
+            notes_log.append(
+                f"Zulu {dt_off_zulu.strftime('%d/%m/%Y')} ({ac_reg}): Combined DUAL/SOLO entry ('{remarks}') logged as Dual by default; verify split minutes in FlightLogger."
+            )
 
         if is_checkride:
             pic_col, copilot_col = "SELF", (actor_full if actor_full else "Examiner")
@@ -962,6 +975,20 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
             pic_col, copilot_col = "SELF", "—"
         else:
             pic_col, copilot_col = (actor_full if actor_full else "Instructor"), "SELF"
+
+        if dual_col_m > 0 or solo_col_m > 0:
+            effective_solo_m = solo_col_m if solo_col_m > 0 else max(0, total_m - dual_col_m)
+            effective_dual_m = dual_col_m if dual_col_m > 0 else max(0, total_m - effective_solo_m)
+            ratio_solo = effective_solo_m / max(1, effective_solo_m + effective_dual_m)
+            solo_day_m = round(day_m * ratio_solo)
+            dual_day_m = max(0, day_m - solo_day_m)
+            solo_night_m = round(night_m * ratio_solo)
+            dual_night_m = max(0, night_m - solo_night_m)
+        else:
+            solo_day_m = day_m if (is_solo or is_checkride) else 0
+            dual_day_m = 0 if (is_solo or is_checkride) else day_m
+            solo_night_m = night_m if (is_solo or is_checkride) else 0
+            dual_night_m = 0 if (is_solo or is_checkride) else night_m
 
         processed_flights.append({
             "dt_off_zulu": dt_off_zulu,
@@ -976,14 +1003,14 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
             "from_to": f"{first_present_col(row, ['departure_airport_name', 'departure'], '')} - {first_present_col(row, ['arrival_airport_name', 'arrival'], '')}".strip(" -"),
             "atd": dt_off_zulu.strftime("%H:%M"),
             "ata": dt_on_zulu.strftime("%H:%M"),
-            "se_day_pic": day_m if (engines == 1 and (is_solo or is_checkride)) else 0,
-            "se_day_dual": day_m if (engines == 1 and not (is_solo or is_checkride)) else 0,
-            "se_night_pic": night_m if (engines == 1 and (is_solo or is_checkride)) else 0,
-            "se_night_dual": night_m if (engines == 1 and not (is_solo or is_checkride)) else 0,
-            "me_day_pic": day_m if (engines == 2 and (is_solo or is_checkride)) else 0,
-            "me_day_dual": day_m if (engines == 2 and not (is_solo or is_checkride)) else 0,
-            "me_night_pic": night_m if (engines == 2 and (is_solo or is_checkride)) else 0,
-            "me_night_dual": night_m if (engines == 2 and not (is_solo or is_checkride)) else 0,
+            "se_day_pic": solo_day_m if engines == 1 else 0,
+            "se_day_dual": dual_day_m if engines == 1 else 0,
+            "se_night_pic": solo_night_m if engines == 1 else 0,
+            "se_night_dual": dual_night_m if engines == 1 else 0,
+            "me_day_pic": solo_day_m if engines == 2 else 0,
+            "me_day_dual": dual_day_m if engines == 2 else 0,
+            "me_night_pic": solo_night_m if engines == 2 else 0,
+            "me_night_dual": dual_night_m if engines == 2 else 0,
             "inst_actual": 0,
             "inst_sim": if_m,
             "landings_d": int(float(row.get("landings_day", 0))) if pd.notna(row.get("landings_day")) else int(float(first_present_col(row, ["landings"], 0) or 0)),
@@ -1239,7 +1266,7 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
 
     ws_sims["A1"] = "FLIGHT SIMULATOR TRAINING RECORD (AATD)"
     ws_sims["A1"].font = font_title
-    ws_sims["A2"] = "Times in Zulu"
+    ws_sims["A2"] = "Times in UTC (Zulu)"
     ws_sims["A2"].font = font_subtitle
     sim_headers = [
         "Month", "Date", "Redbird No.", "Type of Simulator",
@@ -1302,7 +1329,7 @@ def render_logbook_app():
 
     with st.expander("ℹ️ How to export your CSV from FlightLogger", expanded=True):
         st.markdown("""
-        * Open **Flightlogger** and tap your profile photo in the top-right corner.
+        * Open **FlightLogger** and tap your profile photo in the top-right corner.
         * Select **Logbook**.
         * At the top, choose a date range starting from your very first flight and click **Find Report**.
         * Go to the third row, click **Export as**, and choose **CSV (Excel)**.
