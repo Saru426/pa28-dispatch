@@ -433,6 +433,21 @@ def cg_is_within_limits(takeoff_weight, cg, ac_type):
         return round(fwd_limit, 2), aft_limit, is_within
 
 
+def instructor_weight(selected_ip: str, override: float) -> tuple[float, float]:
+    """Resolve (weight, baggage) for the front-seat instructor.
+
+    - Listed instructor: the roster weight, unless an override is entered
+      (e.g. their roster weight is out of date).
+    - "None" (instructor not in the list): the manually entered weight,
+      if any, otherwise 0 (no instructor aboard). Baggage is unknown
+      for an unlisted instructor, so it is 0.
+    """
+    if selected_ip != "None":
+        wt = float(override) if override > 0 else float(INSTRUCTOR_ROSTER[selected_ip]["wt"])
+        return wt, float(INSTRUCTOR_ROSTER[selected_ip]["bag"])
+    return float(override), 0.0
+
+
 def is_overweight(weight, ac_type):
     """True when weight exceeds max gross (Warrior 2,400 lb / 100i 2,550 lb)."""
     return weight > MAX_GROSS_WT[ac_type]
@@ -779,7 +794,8 @@ def render_dispatch_app():
                 ac_selected = st.selectbox("Select Aircraft:", fleet_keys, index=reg_default_idx)
                 student_weight = st.number_input("Student/Pilot weight (lbs):", min_value=50.0, max_value=400.0, value=_qp_float("sw", 160.0), step=5.0)
                 selected_ip = st.selectbox("Instructor (Adds Weight & Baggage):", ["None"] + sorted(list(INSTRUCTOR_ROSTER.keys())))
-                ip_wt_override = st.number_input("Instructor weight override (lbs, 0 = roster weight):", min_value=0.0, max_value=400.0, value=0.0, step=5.0)
+                ip_wt_override = st.number_input("Instructor weight (lbs):", min_value=0.0, max_value=400.0, value=0.0, step=5.0,
+                    help="Leave 0 to use the roster weight. Enter a weight here if your instructor isn't listed above, or if their roster weight is wrong.")
 
             with col2:
                 pax_weight = st.number_input("Aft Passengers weight (lbs):", min_value=0.0, max_value=400.0, value=0.0, step=5.0)
@@ -803,11 +819,7 @@ def render_dispatch_app():
                 st.session_state.em = active_fleet[ac_selected]["M"]
                 st.session_state.ac_reg = ac_selected.split(" - ")[0]
 
-                if selected_ip != "None":
-                    ip_wt = float(ip_wt_override) if ip_wt_override > 0 else float(INSTRUCTOR_ROSTER[selected_ip]["wt"])
-                    ip_bag = float(INSTRUCTOR_ROSTER[selected_ip]["bag"])
-                else:
-                    ip_wt, ip_bag = 0.0, 0.0
+                ip_wt, ip_bag = instructor_weight(selected_ip, ip_wt_override)
 
                 st.session_state.pw = student_weight + ip_wt
                 st.session_state.pax = pax_weight
