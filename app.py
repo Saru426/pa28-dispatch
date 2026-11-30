@@ -11,6 +11,7 @@ from collections import defaultdict
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.pagebreak import Break
 import pandas as pd
 from PIL import Image, ImageDraw, ImageFont
 import requests
@@ -175,7 +176,7 @@ INSTRUCTOR_ROSTER = {
     "Henry Duncan": {"wt": 170, "bag": 10, "last": "Duncan", "first": "Henry"},
     "Isaac Morales": {"wt": 170, "bag": 15, "last": "Morales", "first": "Isaac"},
     "Jack O'Brien": {"wt": 160, "bag": 10, "last": "O'Brien", "first": "Jack"},
-    "Jacob Burns": {"wt": 165, "bag": 15, "last": "Burns", "first": "Jacob"},
+    "Jacob Burn": {"wt": 165, "bag": 15, "last": "Burn", "first": "Jacob"},
     "Jacob Jenkins": {"wt": 175, "bag": 10, "last": "Jenkins", "first": "Jacob"},
     "Jacob Pownall": {"wt": 145, "bag": 10, "last": "Pownall", "first": "Jacob"},
     "Jaheem Richards": {"wt": 145, "bag": 10, "last": "Richards", "first": "Jaheem"},
@@ -201,7 +202,7 @@ INSTRUCTOR_ROSTER = {
     "Luis Echavarria": {"wt": 240, "bag": 5, "last": "Echavarria", "first": "Luis"},
     "Luke Barreire": {"wt": 175, "bag": 10, "last": "Barreire", "first": "Luke"},
     "Luke Lin": {"wt": 170, "bag": 10, "last": "Lin", "first": "Luke"},
-    "Maddisen Franco": {"wt": 150, "bag": 20, "last": "Franco", "first": "Maddisen"},
+    "Maddison Franco": {"wt": 150, "bag": 20, "last": "Franco", "first": "Maddison"},
     "Madisen Kunkel": {"wt": 140, "bag": 10, "last": "Kunkel", "first": "Madisen"},
     "Marissa Avery": {"wt": 145, "bag": 15, "last": "Avery", "first": "Marissa"},
     "Mary Everett": {"wt": 140, "bag": 10, "last": "Everett", "first": "Mary"},
@@ -265,6 +266,36 @@ def build_instructor_callsign_map() -> dict[str, str]:
 
 INSTRUCTORS_MAP = build_instructor_callsign_map()
 
+# Instructors seen in FlightLogger exports whose weights are NOT on file.
+# Logbook name resolution only — deliberately NOT in INSTRUCTOR_ROSTER, so no
+# guessed weight ever feeds a W&B calculation. (HOWERS does not follow the
+# usual last-4 + first-initial pattern, so it is mapped literally.)
+LOGBOOK_ONLY_INSTRUCTOR_CODES = {
+    "GOONR": "Ryan Goonen",
+    "YOUNB": "Bailey Youngman",
+    "HOWERS": "Samuel Howerton",
+    "KILBR": "Ryan Kilby",
+}
+INSTRUCTORS_MAP.update(LOGBOOK_ONLY_INSTRUCTOR_CODES)
+
+# KVRB runway lengths in feet (FAA). The parallel pair must NOT be lumped:
+# 12R/30L is the long runway (7,314 ft); 12L/30R is the short one (3,505 ft).
+KVRB_RUNWAY_LENGTHS = {
+    "12L": 3505, "12R": 7314, "30L": 7314, "30R": 3505,
+    "04": 4974, "22": 4974,
+}
+# Conservative distance check: if the numbers fit the shortest runway at
+# KVRB (12L/30R), they fit any runway here.
+KVRB_SHORTEST_RUNWAY_FT = 3505
+KVRB_SHORTEST_RUNWAY_NAME = "12L/30R"
+
+MAX_GROSS_WT = {"Warrior III": 2400, "Pilot 100i": 2550}
+MAX_DEMONSTRATED_XW_KT = 17  # PA-28 max demonstrated crosswind (not a limitation)
+FUEL_FULL_GAL = 48  # company policy: full tanks unless overweight or CG out of limits
+FUEL_LB_PER_GAL = 6.0
+FUEL_BURN_GPH = 11.4
+KVRB_FIELD_ELEV_FT = 23
+
 
 # ==============================================================================
 # MODULE 1: PRE-FLIGHT DISPATCH, W&B & PERFORMANCE CALCULATOR
@@ -290,37 +321,67 @@ def extract_wind_from_metar(metar):
 
 
 def parse_metar_wind(wind_str):
+    """Return (direction_deg, sustained_kt, gust_kt). Gust is 0 when absent.
+
+    The gust factor is kept — performance and crosswind checks must use it,
+    not sustained wind only. VRB returns direction 0.
+    """
     wind_str = wind_str.upper()
     multiplier = 1.94384 if "MPS" in wind_str else 1.0
     wind_str = wind_str.replace("KT", "").replace("MPS", "")
     if "V" in wind_str and not wind_str.startswith("VRB"):
         wind_str = wind_str.split()[0]
+    gust_kt = 0
     if "G" in wind_str:
-        wind_str = wind_str.split("G")[0]
+        before_g, after_g = wind_str.split("G", 1)
+        gust_match = re.match(r"(\d+)", after_g)
+        if gust_match:
+            gust_kt = int(int(gust_match.group(1)) * multiplier)
+        wind_str = before_g
     if wind_str.startswith("VRB"):
-        return 0, int(int(wind_str[3:]) * multiplier)
-    return int(wind_str[:3]), int(int(wind_str[3:]) * multiplier)
+        return 0, int(int(wind_str[3:]) * multiplier), gust_kt
+    return int(wind_str[:3]), int(int(wind_str[3:]) * multiplier), gust_kt
 
 
-def calculate_runway_winds(wind_dir, speed):
-    runways = {"12L/R": 120, "30L/R": 300, "04": 40, "22": 220}
+def calculate_runway_winds(wind_dir, speed, gust_speed=0):
+    # All six KVRB runway directions, each with its true length. The parallel
+    # pair is split: 12L/30R (3,505 ft) and 12R/30L (7,314 ft) are NOT the
+    # same runway, and the wind math must not lump them either.
+    runways = {"12L": 120, "12R": 120, "30L": 300, "30R": 300, "04": 40, "22": 220}
     results = []
     for rwy, hdg in runways.items():
         if speed == 0:
-            hw, xw = 0.0, 0.0
+            hw, xw, xw_gust = 0.0, 0.0, 0.0
         else:
             angle_rad = math.radians(wind_dir - hdg)
             hw = speed * math.cos(angle_rad)
             xw = abs(speed * math.sin(angle_rad))
-        results.append({"Runway": rwy, "Headwind (kts)": round(hw, 1), "Crosswind (kts)": round(xw, 1)})
+            xw_gust = abs(max(speed, gust_speed) * math.sin(angle_rad))
+        results.append({
+            "Runway": rwy,
+            "Headwind (kts)": round(hw, 1),
+            "Crosswind (kts)": round(xw, 1),
+            "Crosswind gust (kts)": round(xw_gust, 1),
+            "Length (ft)": KVRB_RUNWAY_LENGTHS[rwy],
+        })
     return results
 
 
 def get_best_runway(runway_winds_list, speed):
+    """Best runway by headwind; among runways within 1 kt of the best
+    headwind, prefer the lowest gust crosswind, then the longest runway.
+
+    Returns (runway, headwind_kt, crosswind_kt, gust_crosswind_kt).
+    """
     if speed == 0:
-        return "12L/R", 0.0, 0.0
-    best = max(runway_winds_list, key=lambda x: x["Headwind (kts)"])
-    return best["Runway"], best["Headwind (kts)"], best["Crosswind (kts)"]
+        return "12R", 0.0, 0.0, 0.0
+    best_hw = max(r["Headwind (kts)"] for r in runway_winds_list)
+    contenders = [r for r in runway_winds_list if r["Headwind (kts)"] >= best_hw - 1.0]
+    best = min(
+        contenders,
+        key=lambda x: (x["Crosswind gust (kts)"], -x["Length (ft)"], -x["Headwind (kts)"]),
+    )
+    return best["Runway"], best["Headwind (kts)"], best["Crosswind (kts)"], best["Crosswind gust (kts)"]
 
 
 def extract_temperature_from_metar(metar):
@@ -333,7 +394,29 @@ def extract_temperature_from_metar(metar):
     return 20
 
 
+def extract_qnh_from_metar(metar):
+    """QNH in inches of mercury from a METAR (A2992 -> 29.92). None if absent."""
+    if not metar:
+        return None
+    match = re.search(r"\bA(\d{4})\b", metar)
+    if match:
+        return int(match.group(1)) / 100.0
+    return None
+
+
+def calc_density_altitude(temp_c, qnh_inhg=None, field_elev_ft=KVRB_FIELD_ELEV_FT):
+    """Density altitude (ft) from OAT and QNH. Pressure correction is skipped
+    when QNH is unknown (standard 29.92 assumed)."""
+    isa_temp = 15.0 - 1.98 * (field_elev_ft / 1000.0)
+    da = field_elev_ft + 120.0 * (temp_c - isa_temp)
+    if qnh_inhg is not None:
+        da += 1000.0 * (29.92 - qnh_inhg)
+    return int(round(da / 10.0) * 10)
+
+
 def cg_is_within_limits(takeoff_weight, cg, ac_type):
+    """CG envelope check only — max gross weight is checked separately by
+    is_overweight() so the sheet can say which limit actually failed."""
     if ac_type == "Warrior III":
         cg_limits_table = [
             (2000, 83.8, 93), (2050, 84.3, 93), (2100, 84.8, 93),
@@ -346,8 +429,78 @@ def cg_is_within_limits(takeoff_weight, cg, ac_type):
     else:
         aft_limit = 93.0
         fwd_limit = 82.0 if takeoff_weight <= 2050 else 82.0 + ((takeoff_weight - 2050) / 90.0)
-        is_within = fwd_limit <= cg <= aft_limit and takeoff_weight <= 2558
+        is_within = fwd_limit <= cg <= aft_limit
         return round(fwd_limit, 2), aft_limit, is_within
+
+
+def is_overweight(weight, ac_type):
+    """True when weight exceeds max gross (Warrior 2,400 lb / 100i 2,550 lb)."""
+    return weight > MAX_GROSS_WT[ac_type]
+
+
+def calc_weight_balance(ew, ea, em, front_seat_wt, pax_wt, bag_wt, fuel_gal, lesson_hours, ac_type):
+    """Full W&B chain for one fuel load. Returns the wb_dict the dispatch
+    sheet consumes. Fuel is the only input that varies between calls, so the
+    fuel-offload search reuses this verbatim instead of duplicating math."""
+    pilot_arm, pax_arm, fuel_arm = 80.5, 118.1, 95.0
+    baggage_arm = 142.8 if ac_type == "Warrior III" else 0
+    fuel_wt = fuel_gal * FUEL_LB_PER_GAL
+    taxi_wt = -7.0 if ac_type == "Warrior III" else -8.0
+    burn_wt = -(lesson_hours * FUEL_BURN_GPH * FUEL_LB_PER_GAL)
+
+    ew_mom = em
+    front_mom = front_seat_wt * pilot_arm
+    pax_mom = pax_wt * pax_arm
+    bag_mom = bag_wt * baggage_arm
+    fuel_mom = fuel_wt * fuel_arm
+
+    ramp_wt = ew + front_seat_wt + pax_wt + bag_wt + fuel_wt
+    ramp_mom = ew_mom + front_mom + pax_mom + bag_mom + fuel_mom
+    ramp_cg = ramp_mom / ramp_wt if ramp_wt > 0 else 0
+
+    taxi_mom = taxi_wt * fuel_arm
+    to_wt = ramp_wt + taxi_wt
+    to_mom = ramp_mom + taxi_mom
+    to_cg = to_mom / to_wt if to_wt > 0 else 0
+
+    burn_mom = burn_wt * fuel_arm
+    ld_wt = to_wt + burn_wt
+    ld_mom = to_mom + burn_mom
+    ld_cg = ld_mom / ld_wt if ld_wt > 0 else 0
+
+    return {
+        "bew_wt": ew, "bew_arm": ea, "bew_mom": ew_mom,
+        "pilot_wt": front_seat_wt, "pilot_arm": pilot_arm, "pilot_mom": front_mom,
+        "pax_wt": pax_wt, "pax_arm": pax_arm, "pax_mom": pax_mom,
+        "bag_wt": bag_wt, "bag_arm": baggage_arm, "bag_mom": bag_mom,
+        "fuel_wt": fuel_wt, "fuel_arm": fuel_arm, "fuel_mom": fuel_mom,
+        "ramp_wt": ramp_wt, "ramp_cg": ramp_cg, "ramp_mom": ramp_mom,
+        "taxi_wt": taxi_wt, "taxi_arm": fuel_arm, "taxi_mom": taxi_mom,
+        "to_wt": to_wt, "to_cg": to_cg, "to_mom": to_mom,
+        "burn_wt": burn_wt, "burn_arm": fuel_arm, "burn_mom": burn_mom,
+        "ld_wt": ld_wt, "ld_cg": ld_cg, "ld_mom": ld_mom,
+    }
+
+
+def wb_all_within_limits(wb, ac_type):
+    """True when takeoff + landing CG are in the envelope and takeoff weight
+    is at or below max gross."""
+    _, _, to_ok = cg_is_within_limits(wb["to_wt"], wb["to_cg"], ac_type)
+    _, _, ld_ok = cg_is_within_limits(wb["ld_wt"], wb["ld_cg"], ac_type)
+    return to_ok and ld_ok and not is_overweight(wb["to_wt"], ac_type)
+
+
+def suggest_fuel_offload(ew, ea, em, front_seat_wt, pax_wt, bag_wt, lesson_hours, ac_type, fuel_gal=FUEL_FULL_GAL):
+    """If the full-fuel calc is overweight or CG out of limits, find the
+    largest fuel load (whole gallons) that fixes it — never below the lesson
+    burn plus a 45-minute reserve. Returns (offload_gal, new_fuel_gal), or
+    None when fuel alone cannot fix it."""
+    min_fuel_gal = math.ceil(lesson_hours * FUEL_BURN_GPH + 45.0 / 60.0 * FUEL_BURN_GPH)
+    for gal in range(int(fuel_gal) - 1, max(min_fuel_gal, 0) - 1, -1):
+        wb = calc_weight_balance(ew, ea, em, front_seat_wt, pax_wt, bag_wt, gal, lesson_hours, ac_type)
+        if wb_all_within_limits(wb, ac_type):
+            return (int(fuel_gal) - gal, gal)
+    return None
 
 
 def calc_flaps_0_ground_roll_warrior(w, t, hw):
@@ -519,8 +672,10 @@ def generate_dispatch_sheet(wb_data, perf_data, env_data):
     write(1876, 2790, perf_data["land_obs"], ".0f")
 
     # Section 3: Weather & Runway
+    # Runway length is the RECOMMENDED runway's true length (12R/30L 7,314 ft,
+    # 12L/30R 3,505 ft, 04/22 4,974 ft) — the parallels are never lumped.
     rwy_str = env_data["rwy"]
-    rwy_len_int = 7314 if "12" in rwy_str or "30" in rwy_str else 4974
+    rwy_len_int = KVRB_RUNWAY_LENGTHS.get(rwy_str, 4974)
     draw.text((1541, 3077), f"{rwy_str} - {rwy_len_int}'", fill=color, font=font_large, anchor="mm")
 
     base_x = 2300
@@ -538,12 +693,29 @@ def generate_dispatch_sheet(wb_data, perf_data, env_data):
         current_y += 90
 
     current_y = box_y1 + 90
-    draw.text(
-        (base_x, current_y),
-        f"HW: {env_data['hw']:.1f} kts   |   XW: {env_data['xw']:.1f} kts at {rwy_str}",
-        fill=color, font=font_data, anchor="lm"
-    )
+    hw_txt = f"HW: {env_data['hw']:.1f} kts   |   XW: {env_data['xw']:.1f} kts"
+    if env_data.get("gust_kt", 0) > 0:
+        hw_txt += f" (gust XW {env_data['xw_gust']:.1f})"
+    hw_txt += f" at {rwy_str}"
+    draw.text((base_x, current_y), hw_txt, fill=color, font=font_data, anchor="lm")
     current_y += 90
+
+    if env_data.get("da_ft") is not None:
+        draw.text((base_x, current_y), f"Density altitude: {env_data['da_ft']:,.0f} ft", fill=color, font=font_data, anchor="lm")
+        current_y += 90
+
+    if env_data.get("wx_source") == "Manual":
+        draw.text((base_x, current_y), "Weather entered manually", fill=color, font=font_data, anchor="lm")
+        current_y += 90
+
+    if env_data.get("xw_gust", 0) > MAX_DEMONSTRATED_XW_KT:
+        draw.text((base_x, current_y), f"WARNING: XW gust {env_data['xw_gust']:.0f} kt > 17 kt demonstrated", fill=color, font=font_large, anchor="lm")
+        current_y += 90
+
+    max_gross = MAX_GROSS_WT[env_data["ac_type"]]
+    if wb_data["to_wt"] > max_gross:
+        draw.text((base_x, current_y), f"WARNING: OVERWEIGHT T/O {wb_data['to_wt']:.0f} lb > {max_gross} lb", fill=color, font=font_large, anchor="lm")
+        current_y += 90
 
     _, _, to_ok = cg_is_within_limits(wb_data["to_wt"], wb_data["to_cg"], env_data["ac_type"])
     _, _, ld_ok = cg_is_within_limits(wb_data["ld_wt"], wb_data["ld_cg"], env_data["ac_type"])
@@ -557,10 +729,12 @@ def generate_dispatch_sheet(wb_data, perf_data, env_data):
         perf_data["roll_25"], perf_data["obs_25"],
         perf_data["land_roll"], perf_data["land_obs"],
     ])
+    # Distances are checked against the SHORTEST runway at KVRB (12L/30R,
+    # 3,505 ft): if they fit the shortest, they fit any runway here.
     dist_status = (
-        f"All Distances < {rwy_len_int}' RWY (Clear)"
-        if max_dist < rwy_len_int
-        else f"WARNING: Exceeds {rwy_len_int}' RWY"
+        f"All Distances < {KVRB_SHORTEST_RUNWAY_FT}' shortest RWY (Clear)"
+        if max_dist < KVRB_SHORTEST_RUNWAY_FT
+        else f"WARNING: Exceeds {KVRB_SHORTEST_RUNWAY_FT}' shortest RWY"
     )
     draw.text((base_x, current_y), dist_status, fill=color, font=font_large, anchor="lm")
 
@@ -577,15 +751,35 @@ def render_dispatch_app():
         st.markdown("Calculate Weight & Balance, METAR crosswinds, and ground roll using active fleet specs.")
         st.markdown("---")
 
-        ac_type_choice = st.radio("Select Aircraft Type:", ["Warrior III", "Pilot 100i"], horizontal=True)
+        # Inputs persist across refreshes via the page address (query params),
+        # so the student weight does not need retyping every flight.
+        qp = st.query_params
+
+        def _qp_float(key, default):
+            try:
+                return float(qp.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        ac_type_default = qp.get("ac", "Warrior III")
+        if ac_type_default not in ("Warrior III", "Pilot 100i"):
+            ac_type_default = "Warrior III"
+        ac_type_choice = st.radio(
+            "Select Aircraft Type:", ["Warrior III", "Pilot 100i"], horizontal=True,
+            index=["Warrior III", "Pilot 100i"].index(ac_type_default),
+        )
         active_fleet = WARRIOR_FLEET_DATA if ac_type_choice == "Warrior III" else PILOT_100I_FLEET_DATA
+
+        fleet_keys = list(active_fleet.keys())
+        reg_default_idx = fleet_keys.index(qp.get("reg")) if qp.get("reg") in fleet_keys else 0
 
         with st.form("dispatch_form"):
             col1, col2 = st.columns(2)
             with col1:
-                ac_selected = st.selectbox("Select Aircraft:", list(active_fleet.keys()))
-                student_weight = st.number_input("Student/Pilot weight (lbs):", min_value=50.0, max_value=400.0, value=160.0, step=5.0)
+                ac_selected = st.selectbox("Select Aircraft:", fleet_keys, index=reg_default_idx)
+                student_weight = st.number_input("Student/Pilot weight (lbs):", min_value=50.0, max_value=400.0, value=_qp_float("sw", 160.0), step=5.0)
                 selected_ip = st.selectbox("Instructor (Adds Weight & Baggage):", ["None"] + sorted(list(INSTRUCTOR_ROSTER.keys())))
+                ip_wt_override = st.number_input("Instructor weight override (lbs, 0 = roster weight):", min_value=0.0, max_value=400.0, value=0.0, step=5.0)
 
             with col2:
                 pax_weight = st.number_input("Aft Passengers weight (lbs):", min_value=0.0, max_value=400.0, value=0.0, step=5.0)
@@ -596,8 +790,13 @@ def render_dispatch_app():
                     st.info("ℹ️ Piper 100i has no baggage compartment. Bags roll into rear passenger weight.")
 
                 lesson_hours = st.number_input("Est. flight duration (hours):", min_value=0.5, max_value=6.0, value=1.5, step=0.1)
+                fuel_gal = st.number_input("Fuel on board (US gal):", min_value=0.0, max_value=48.0, value=_qp_float("fuel", float(FUEL_FULL_GAL)), step=1.0, help="Company policy: full tanks (48 gal) unless overweight or CG out of limits.")
 
             if st.form_submit_button("Calculate & Generate Sheet", type="primary", use_container_width=True):
+                st.query_params["ac"] = ac_type_choice
+                st.query_params["reg"] = ac_selected
+                st.query_params["sw"] = f"{student_weight:.0f}"
+                st.query_params["fuel"] = f"{fuel_gal:.0f}"
                 st.session_state.ac_type = ac_type_choice
                 st.session_state.ew = active_fleet[ac_selected]["W"]
                 st.session_state.ea = active_fleet[ac_selected]["A"]
@@ -605,7 +804,7 @@ def render_dispatch_app():
                 st.session_state.ac_reg = ac_selected.split(" - ")[0]
 
                 if selected_ip != "None":
-                    ip_wt = float(INSTRUCTOR_ROSTER[selected_ip]["wt"])
+                    ip_wt = float(ip_wt_override) if ip_wt_override > 0 else float(INSTRUCTOR_ROSTER[selected_ip]["wt"])
                     ip_bag = float(INSTRUCTOR_ROSTER[selected_ip]["bag"])
                 else:
                     ip_wt, ip_bag = 0.0, 0.0
@@ -619,6 +818,7 @@ def render_dispatch_app():
                     st.session_state.bw = 0.0
                     st.session_state.pax += ip_bag
 
+                st.session_state.fuel_gal = fuel_gal
                 st.session_state.lh = lesson_hours
                 st.session_state.dispatch_subpage = "results"
                 st.rerun()
@@ -628,104 +828,178 @@ def render_dispatch_app():
         st.subheader("📊 Dispatch Results & Performance Summary")
         st.markdown("---")
 
-        empty_arm = st.session_state.ea
-        pilot_arm, pax_arm, fuel_arm = 80.5, 118.1, 95.0
-        baggage_arm = 142.8 if st.session_state.ac_type == "Warrior III" else 0
+        fuel_gal = float(st.session_state.get("fuel_gal", FUEL_FULL_GAL))
+        wb_dict = calc_weight_balance(
+            st.session_state.ew, st.session_state.ea, st.session_state.em,
+            st.session_state.pw, st.session_state.pax, st.session_state.bw,
+            fuel_gal, st.session_state.lh, st.session_state.ac_type,
+        )
+        to_wt, to_cg = wb_dict["to_wt"], wb_dict["to_cg"]
+        ld_wt, ld_cg = wb_dict["ld_wt"], wb_dict["ld_cg"]
 
-        front_seat_wt = st.session_state.pw
-        fuel_wt = 288.0
-        taxi_wt = -7.0 if st.session_state.ac_type == "Warrior III" else -8.0
-        burn_wt = -(st.session_state.lh * 11.4 * 6)
+        # --- Weather: live METAR, or manual entry when the METAR fetch fails.
+        with st.spinner("Fetching METAR..."):
+            metar = fetch_metar()
+        manual_wx = st.session_state.get("manual_wx")
+        wx_source = "METAR"
+        if metar:
+            wind_str = extract_wind_from_metar(metar)
+            wind_dir, wind_speed, gust_kt = parse_metar_wind(wind_str)
+            temp = extract_temperature_from_metar(metar)
+            qnh = extract_qnh_from_metar(metar)
+            metar_display = metar
+        elif manual_wx:
+            wind_dir = int(manual_wx["dir"])
+            wind_speed = float(manual_wx["speed"])
+            gust_kt = float(manual_wx["gust"])
+            temp = float(manual_wx["temp"])
+            qnh = float(manual_wx["qnh"])
+            wx_source = "Manual"
+            metar_display = (
+                f"Manual weather — wind {wind_dir:03d} at {wind_speed:.0f} kt"
+                + (f" gust {gust_kt:.0f} kt" if gust_kt > 0 else "")
+                + f", temp {temp:.0f}C, QNH {qnh:.2f}"
+            )
+        else:
+            st.error("Failed to fetch METAR data for KVRB. Enter the weather manually to continue.")
+            with st.form("manual_wx_form"):
+                m_col1, m_col2 = st.columns(2)
+                with m_col1:
+                    m_dir = st.number_input("Wind direction (deg):", min_value=0, max_value=360, value=120, step=10)
+                    m_speed = st.number_input("Wind speed (kt):", min_value=0.0, max_value=60.0, value=10.0, step=1.0)
+                    m_gust = st.number_input("Wind gust (kt, 0 if none):", min_value=0.0, max_value=80.0, value=0.0, step=1.0)
+                with m_col2:
+                    m_temp = st.number_input("Temperature (C):", min_value=-10.0, max_value=45.0, value=28.0, step=1.0)
+                    m_qnh = st.number_input("QNH (inHg):", min_value=28.00, max_value=31.00, value=29.92, step=0.01)
+                if st.form_submit_button("Use manual weather", type="primary", use_container_width=True):
+                    st.session_state.manual_wx = {"dir": m_dir, "speed": m_speed, "gust": m_gust, "temp": m_temp, "qnh": m_qnh}
+                    st.rerun()
+            if st.button("🔙 Back to Inputs"):
+                st.session_state.dispatch_subpage = "home"
+                st.rerun()
+            st.stop()
 
-        ew_mom = st.session_state.em
-        front_mom = front_seat_wt * pilot_arm
-        pax_mom = st.session_state.pax * pax_arm
-        bag_mom = st.session_state.bw * baggage_arm
-        fuel_mom = fuel_wt * fuel_arm
+        da_ft = calc_density_altitude(temp, qnh)
+        rwy_winds = calculate_runway_winds(wind_dir, wind_speed, gust_kt)
+        best_rwy, best_hw, best_xw, best_xw_gust = get_best_runway(rwy_winds, wind_speed)
 
-        ramp_wt = st.session_state.ew + front_seat_wt + st.session_state.pax + st.session_state.bw + fuel_wt
-        ramp_mom = ew_mom + front_mom + pax_mom + bag_mom + fuel_mom
-        ramp_cg = ramp_mom / ramp_wt if ramp_wt > 0 else 0
-
-        taxi_mom = taxi_wt * fuel_arm
-        to_wt = ramp_wt + taxi_wt
-        to_mom = ramp_mom + taxi_mom
-        to_cg = to_mom / to_wt if to_wt > 0 else 0
-
-        burn_mom = burn_wt * fuel_arm
-        ld_wt = to_wt + burn_wt
-        ld_mom = to_mom + burn_mom
-        ld_cg = ld_mom / ld_wt if ld_wt > 0 else 0
-
-        wb_dict = {
-            "bew_wt": st.session_state.ew, "bew_arm": empty_arm, "bew_mom": ew_mom,
-            "pilot_wt": front_seat_wt, "pilot_arm": pilot_arm, "pilot_mom": front_mom,
-            "pax_wt": st.session_state.pax, "pax_arm": pax_arm, "pax_mom": pax_mom,
-            "bag_wt": st.session_state.bw, "bag_arm": baggage_arm, "bag_mom": bag_mom,
-            "fuel_wt": fuel_wt, "fuel_arm": fuel_arm, "fuel_mom": fuel_mom,
-            "ramp_wt": ramp_wt, "ramp_cg": ramp_cg, "ramp_mom": ramp_mom,
-            "taxi_wt": taxi_wt, "taxi_arm": fuel_arm, "taxi_mom": taxi_mom,
-            "to_wt": to_wt, "to_cg": to_cg, "to_mom": to_mom,
-            "burn_wt": burn_wt, "burn_arm": fuel_arm, "burn_mom": burn_mom,
-            "ld_wt": ld_wt, "ld_cg": ld_cg, "ld_mom": ld_mom,
+        env_dict = {
+            "metar": metar_display, "rwy": best_rwy, "hw": best_hw, "xw": best_xw,
+            "xw_gust": best_xw_gust, "gust_kt": gust_kt, "da_ft": da_ft,
+            "wx_source": wx_source,
+            "ac_reg": st.session_state.ac_reg, "ac_type": st.session_state.ac_type,
         }
 
-        with st.spinner("Fetching METAR and computing calculations..."):
-            metar = fetch_metar()
-            if not metar:
-                st.error("Failed to fetch METAR data for KVRB.")
-                if st.button("🔙 Back to Inputs"):
-                    st.session_state.dispatch_subpage = "home"
+        perf_dict = {}
+        if st.session_state.ac_type == "Warrior III":
+            perf_dict["roll_0"] = calc_flaps_0_ground_roll_warrior(to_wt, temp, best_hw)
+            perf_dict["obs_0"] = calc_flaps_0_obstacle_warrior(to_wt, temp, best_hw)
+            perf_dict["roll_25"] = calc_flaps_25_ground_roll_warrior(to_wt, temp, best_hw)
+            perf_dict["obs_25"] = calc_flaps_25_obstacle_warrior(to_wt, temp, best_hw)
+            perf_dict["land_roll"] = calc_landing_ground_roll_warrior(ld_wt, temp, best_hw)
+            perf_dict["land_obs"] = calc_landing_obstacle_warrior(ld_wt, temp, best_hw)
+        else:
+            perf_dict["roll_0"] = calc_flaps_0_ground_roll_100i(to_wt, temp, best_hw)
+            perf_dict["obs_0"] = calc_flaps_0_obstacle_100i(to_wt, temp, best_hw)
+            perf_dict["roll_25"] = calc_flaps_25_ground_roll_100i(to_wt, temp, best_hw)
+            perf_dict["obs_25"] = calc_flaps_25_obstacle_100i(to_wt, temp, best_hw)
+            perf_dict["land_roll"] = calc_landing_ground_roll_100i(ld_wt, temp, best_hw)
+            perf_dict["land_obs"] = calc_landing_obstacle_100i(ld_wt, temp, best_hw)
+
+        perf_dict["Vy"] = 79 if st.session_state.ac_type == "Warrior III" else 76
+
+        final_img = generate_dispatch_sheet(wb_data=wb_dict, perf_data=perf_dict, env_data=env_dict)
+        if final_img:
+            st.image(final_img)
+        else:
+            st.error("Template 'wb_template.jpg' not found in working directory.")
+
+        # --- The crux, as text below the sheet (just the numbers that matter).
+        to_fwd, to_aft, to_cg_ok = cg_is_within_limits(to_wt, to_cg, st.session_state.ac_type)
+        ld_fwd, ld_aft, ld_cg_ok = cg_is_within_limits(ld_wt, ld_cg, st.session_state.ac_type)
+        max_gross = MAX_GROSS_WT[st.session_state.ac_type]
+        max_dist = max([
+            perf_dict["roll_0"], perf_dict["obs_0"],
+            perf_dict["roll_25"], perf_dict["obs_25"],
+            perf_dict["land_roll"], perf_dict["land_obs"],
+        ])
+        over = is_overweight(to_wt, st.session_state.ac_type)
+        xw_flag = best_xw_gust > MAX_DEMONSTRATED_XW_KT
+        dist_ok = max_dist < KVRB_SHORTEST_RUNWAY_FT
+        all_clear = to_cg_ok and ld_cg_ok and not over and not xw_flag and dist_ok
+
+        st.markdown("### Summary")
+        st.markdown(
+            f"- **Takeoff:** {to_wt:.0f} lb, CG {to_cg:.2f} (limits {to_fwd:.1f}–{to_aft:.1f}) — {'within limits' if to_cg_ok else 'CG OUT OF LIMITS'}"
+            + (f" — **OVERWEIGHT** (max {max_gross} lb)" if over else "")
+            + f"\n- **Landing:** {ld_wt:.0f} lb, CG {ld_cg:.2f} — {'within limits' if ld_cg_ok else 'CG OUT OF LIMITS'}"
+            + f"\n- **Worst distance:** {max_dist:.0f} ft vs shortest runway {KVRB_SHORTEST_RUNWAY_NAME} ({KVRB_SHORTEST_RUNWAY_FT:,} ft) — {'clear' if dist_ok else 'EXCEEDS'}"
+            + f"\n- **Wind:** HW {best_hw:.1f} kt, XW {best_xw:.1f} kt"
+            + (f" (gust XW {best_xw_gust:.1f} kt — exceeds 17 kt max demonstrated)" if xw_flag else (f" (gust XW {best_xw_gust:.1f} kt)" if gust_kt > 0 else ""))
+            + f" at {best_rwy} ({KVRB_RUNWAY_LENGTHS[best_rwy]:,} ft)"
+            + f"\n- **Vy:** {perf_dict['Vy']} kt | **Fuel:** {fuel_gal:.0f} gal ({wb_dict['fuel_wt']:.0f} lb), endurance {fuel_gal / FUEL_BURN_GPH:.1f} hr, reserve after lesson {max(0.0, fuel_gal - st.session_state.lh * FUEL_BURN_GPH):.1f} gal"
+            + f"\n- **Density altitude:** {da_ft:,} ft | **Weather:** {wx_source}"
+        )
+        if all_clear:
+            st.success("All checks clear.")
+        else:
+            problems = []
+            if over:
+                problems.append(f"overweight (T/O {to_wt:.0f} lb > {max_gross} lb max gross)")
+            if not to_cg_ok:
+                problems.append("takeoff CG out of limits")
+            if not ld_cg_ok:
+                problems.append("landing CG out of limits")
+            if xw_flag:
+                problems.append(f"gust crosswind {best_xw_gust:.1f} kt exceeds 17 kt max demonstrated")
+            if not dist_ok:
+                problems.append(f"worst distance {max_dist:.0f} ft exceeds shortest runway {KVRB_SHORTEST_RUNWAY_FT:,} ft")
+            st.warning("Check: " + "; ".join(problems) + ".")
+
+        st.markdown("**Runway winds (all KVRB runways):**")
+        st.dataframe(
+            [{
+                "Runway": ("★ " if r["Runway"] == best_rwy else "") + r["Runway"],
+                "HW (kt)": r["Headwind (kts)"],
+                "XW (kt)": r["Crosswind (kts)"],
+                "Gust XW (kt)": r["Crosswind gust (kts)"],
+                "Length (ft)": f"{r['Length (ft)']:,}",
+            } for r in rwy_winds],
+            hide_index=True, use_container_width=True,
+        )
+
+        # Fuel is full tanks by policy; offload only when weight/CG demand it.
+        if over or not to_cg_ok or not ld_cg_ok:
+            suggestion = suggest_fuel_offload(
+                st.session_state.ew, st.session_state.ea, st.session_state.em,
+                st.session_state.pw, st.session_state.pax, st.session_state.bw,
+                st.session_state.lh, st.session_state.ac_type, fuel_gal,
+            )
+            if suggestion:
+                off_gal, new_gal = suggestion
+                st.info(f"Company policy is full tanks, but offloading **{off_gal} gal** (to {new_gal} gal) brings weight and CG within limits.")
+                if st.button(f"Apply offload — use {new_gal} gal", type="primary", use_container_width=True):
+                    st.session_state.fuel_gal = float(new_gal)
+                    st.query_params["fuel"] = f"{new_gal:.0f}"
                     st.rerun()
-                st.stop()
-
-            wind_str = extract_wind_from_metar(metar)
-            wind_dir, wind_speed = parse_metar_wind(wind_str)
-            temp = extract_temperature_from_metar(metar)
-            best_rwy, best_hw, best_xw = get_best_runway(calculate_runway_winds(wind_dir, wind_speed), wind_speed)
-
-            env_dict = {
-                "metar": metar, "rwy": best_rwy, "hw": best_hw, "xw": best_xw,
-                "ac_reg": st.session_state.ac_reg, "ac_type": st.session_state.ac_type,
-            }
-
-            perf_dict = {}
-            if st.session_state.ac_type == "Warrior III":
-                perf_dict["roll_0"] = calc_flaps_0_ground_roll_warrior(to_wt, temp, best_hw)
-                perf_dict["obs_0"] = calc_flaps_0_obstacle_warrior(to_wt, temp, best_hw)
-                perf_dict["roll_25"] = calc_flaps_25_ground_roll_warrior(to_wt, temp, best_hw)
-                perf_dict["obs_25"] = calc_flaps_25_obstacle_warrior(to_wt, temp, best_hw)
-                perf_dict["land_roll"] = calc_landing_ground_roll_warrior(ld_wt, temp, best_hw)
-                perf_dict["land_obs"] = calc_landing_obstacle_warrior(ld_wt, temp, best_hw)
             else:
-                perf_dict["roll_0"] = calc_flaps_0_ground_roll_100i(to_wt, temp, best_hw)
-                perf_dict["obs_0"] = calc_flaps_0_obstacle_100i(to_wt, temp, best_hw)
-                perf_dict["roll_25"] = calc_flaps_25_ground_roll_100i(to_wt, temp, best_hw)
-                perf_dict["obs_25"] = calc_flaps_25_obstacle_100i(to_wt, temp, best_hw)
-                perf_dict["land_roll"] = calc_landing_ground_roll_100i(ld_wt, temp, best_hw)
-                perf_dict["land_obs"] = calc_landing_obstacle_100i(ld_wt, temp, best_hw)
+                st.warning("Fuel offload alone cannot fix this (fuel would drop below lesson burn + 45-min reserve) — reduce weight instead.")
 
-            perf_dict["Vy"] = 79 if st.session_state.ac_type == "Warrior III" else 76
+        if final_img:
+            buf = io.BytesIO()
+            final_img.convert("RGB").save(buf, format="PDF", resolution=300.0)
 
-            st.image(final_img if (final_img := generate_dispatch_sheet(wb_data=wb_dict, perf_data=perf_dict, env_data=env_dict)) else "")
-            
-            if final_img:
-                buf = io.BytesIO()
-                final_img.convert("RGB").save(buf, format="PDF", resolution=300.0)
-
-                b1, b2 = st.columns(2)
-                b1.download_button(
-                    label="📄 Download Dispatch Sheet (PDF)",
-                    data=buf.getvalue(),
-                    file_name=f"{st.session_state.ac_type.lower().replace(' ', '_')}_dispatch_sheet.pdf",
-                    mime="application/pdf",
-                    use_container_width=True,
-                )
-                if b2.button("🔙 Adjust Inputs", type="primary", use_container_width=True):
-                    st.session_state.dispatch_subpage = "home"
-                    st.rerun()
-            else:
-                st.error("Template 'wb_template.jpg' not found in working directory.")
+            b1, b2 = st.columns(2)
+            b1.download_button(
+                label="📄 Download Dispatch Sheet (PDF)",
+                data=buf.getvalue(),
+                file_name=f"{st.session_state.ac_type.lower().replace(' ', '_')}_dispatch_sheet.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
+            if b2.button("🔙 Adjust Inputs", type="primary", use_container_width=True):
+                st.session_state.dispatch_subpage = "home"
+                st.rerun()
 
 
 # ==============================================================================
@@ -943,28 +1217,39 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
                 f"Zulu {dt_off_zulu.strftime('%d/%m/%Y')} ({ac_reg}): Callsign '{actor_code}' not in instructor roster; kept as-is."
             )
 
-        # Check for combined DUAL/SOLO lesson remarks or separate CSV columns
+        # Dual / solo minutes come from the CSV TIME COLUMNS, never from the
+        # remarks text. The export's `dual` and `pilot_in_command_time`
+        # columns are the authority: a combined "DUAL / SOLO" remark with
+        # 0:24 in `pilot_in_command_time` is a 0:24 solo segment, not dual.
         has_dual_solo_split = bool(
             re.search(r"\bDUAL\s*/\s*SOLO\b|\bSOLO\s*/\s*DUAL\b", remarks.upper())
         )
         dual_col_m = parse_time_flex(first_present_col(row, ["dual", "dual_time", "instruction_received"], 0))
         solo_col_m = parse_time_flex(first_present_col(row, ["solo", "solo_time"], 0))
+        pic_col_m = parse_time_flex(first_present_col(row, ["pilot_in_command_time", "pic_time"], 0))
 
         is_checkride = (
             ("Lesson 32" in remarks and "STAGE CHECK" in remarks.upper())
             or ("Lesson 25" in remarks and "FINAL STAGE CHECK" in remarks.upper())
             or ("Lesson 60" in remarks and "FINAL STAGE CHECK" in remarks.upper())
         )
+        # The CSV time columns decide dual vs solo. Remarks text never does:
+        # "PRE-SOLO" is a dual stage check, not a solo flight, so a bare
+        # "SOLO" substring match must not fire on it.
+        col_says_solo = (solo_col_m > 0 or pic_col_m > 0) and dual_col_m == 0
         is_solo = (
-            not has_dual_solo_split
-            and (
-                flight_type_val.lower() == "solo"
-                or actor_code == "AI_ICP025_SINGS"
-                or ("SOLO" in remarks.upper() and not is_checkride)
+            col_says_solo
+            or (
+                not has_dual_solo_split
+                and (
+                    flight_type_val.lower() == "solo"
+                    or actor_code == "AI_ICP025_SINGS"
+                    or (re.search(r"(?<!PRE-)\bSOLO\b", remarks.upper()) is not None and not is_checkride)
+                )
             )
         )
 
-        if has_dual_solo_split and dual_col_m == 0 and solo_col_m == 0:
+        if has_dual_solo_split and dual_col_m == 0 and solo_col_m == 0 and pic_col_m == 0:
             notes_log.append(
                 f"Zulu {dt_off_zulu.strftime('%d/%m/%Y')} ({ac_reg}): Combined DUAL/SOLO entry ('{remarks}') logged as Dual by default; verify split minutes in FlightLogger."
             )
@@ -974,10 +1259,18 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
         elif is_solo:
             pic_col, copilot_col = "SELF", "—"
         else:
-            pic_col, copilot_col = (actor_full if actor_full else "Instructor"), "SELF"
+            # An instructor whose callsign is not in the roster is shown by
+            # callsign, never as SELF — SELF means the student flew solo.
+            pic_col, copilot_col = (actor_full if actor_full else (actor_code if actor_code else "Instructor")), "SELF"
 
-        if dual_col_m > 0 or solo_col_m > 0:
-            effective_solo_m = solo_col_m if solo_col_m > 0 else max(0, total_m - dual_col_m)
+        if is_checkride:
+            # PI/US: checkride hours are PIC, even though FlightLogger logs
+            # the lesson as dual. Names alone are not enough — the hours
+            # must move too, or the PIC total comes out short.
+            solo_day_m, solo_night_m = day_m, night_m
+            dual_day_m, dual_night_m = 0, 0
+        elif dual_col_m > 0 or solo_col_m > 0 or pic_col_m > 0:
+            effective_solo_m = solo_col_m if solo_col_m > 0 else (pic_col_m if pic_col_m > 0 else max(0, total_m - dual_col_m))
             effective_dual_m = dual_col_m if dual_col_m > 0 else max(0, total_m - effective_solo_m)
             ratio_solo = effective_solo_m / max(1, effective_solo_m + effective_dual_m)
             solo_day_m = round(day_m * ratio_solo)
@@ -985,10 +1278,22 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
             solo_night_m = round(night_m * ratio_solo)
             dual_night_m = max(0, night_m - solo_night_m)
         else:
-            solo_day_m = day_m if (is_solo or is_checkride) else 0
-            dual_day_m = 0 if (is_solo or is_checkride) else day_m
-            solo_night_m = night_m if (is_solo or is_checkride) else 0
-            dual_night_m = 0 if (is_solo or is_checkride) else night_m
+            solo_day_m = day_m if is_solo else 0
+            dual_day_m = 0 if is_solo else day_m
+            solo_night_m = night_m if is_solo else 0
+            dual_night_m = 0 if is_solo else night_m
+
+        ldg_d = int(float(row.get("landings_day", 0))) if pd.notna(row.get("landings_day")) else int(float(first_present_col(row, ["landings"], 0) or 0))
+        ldg_n = int(float(row.get("landings_night", 0))) if pd.notna(row.get("landings_night")) else 0
+        dep_airport = str(first_present_col(row, ["departure_airport_name", "departure"], "")).strip()
+        arr_airport = str(first_present_col(row, ["arrival_airport_name", "arrival"], "")).strip()
+        if ldg_d + ldg_n > 1 and dep_airport and arr_airport and dep_airport != arr_airport:
+            # The export shows only first departure and final arrival, so a
+            # second landing on a one-leg route means an intermediate stop
+            # the CSV cannot name — flag it instead of inventing an airport.
+            notes_log.append(
+                f"Zulu {dt_off_zulu.strftime('%d/%m/%Y')} ({ac_reg}): {ldg_d + ldg_n} landings but the route shows only {dep_airport} - {arr_airport} — intermediate landing point(s) are not in the export."
+            )
 
         processed_flights.append({
             "dt_off_zulu": dt_off_zulu,
@@ -1000,7 +1305,7 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
             "engines": engines,
             "pic": pic_col,
             "copilot": copilot_col,
-            "from_to": f"{first_present_col(row, ['departure_airport_name', 'departure'], '')} - {first_present_col(row, ['arrival_airport_name', 'arrival'], '')}".strip(" -"),
+            "from_to": f"{dep_airport} - {arr_airport}".strip(" -"),
             "atd": dt_off_zulu.strftime("%H:%M"),
             "ata": dt_on_zulu.strftime("%H:%M"),
             "se_day_pic": solo_day_m if engines == 1 else 0,
@@ -1013,9 +1318,9 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
             "me_night_dual": dual_night_m if engines == 2 else 0,
             "inst_actual": 0,
             "inst_sim": if_m,
-            "landings_d": int(float(row.get("landings_day", 0))) if pd.notna(row.get("landings_day")) else int(float(first_present_col(row, ["landings"], 0) or 0)),
-            "landings_n": int(float(row.get("landings_night", 0))) if pd.notna(row.get("landings_night")) else 0,
-            "landings_str": f"{int(float(row.get('landings_day', 0))) if pd.notna(row.get('landings_day')) else int(float(first_present_col(row, ['landings'], 0) or 0))} / {int(float(row.get('landings_night', 0))) if pd.notna(row.get('landings_night')) else 0}",
+            "landings_d": ldg_d,
+            "landings_n": ldg_n,
+            "landings_str": f"{ldg_d} / {ldg_n}",
             "duty_m": total_m,
             "remarks": remarks,
         })
@@ -1248,6 +1553,10 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
                     cell.alignment = align_left if c_i == 1 else align_right
                 curr_row += 1
 
+            # One logbook page per printed sheet: a manual page break after
+            # this page's last content row, so LibreOffice does not stack
+            # two or three logbook pages onto one small A4 sheet.
+            ws_log.row_breaks.append(Break(id=curr_row - 1))
             curr_row += 2
             page_num += 1
 
@@ -1299,6 +1608,8 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
         "Ground briefs and zero-time entries are excluded from the flight logbook.",
         "Local US Eastern times are converted to UTC/Zulu (EDT UTC-4, EST UTC-5).",
         "Checkrides (PPL Lesson 32, IR Lesson 25, CPL Lesson 60) are logged as PI/US (SELF as PIC, examiner as Co-Pilot, hours in Day PIC).",
+        "The FlightLogger CSV lists only the first departure and final arrival airport per flight — intermediate touch-and-go and full-stop airports are not in the export and do not appear in the From-To column. Cross-check FlightLogger so every airport where a landing was made is properly recorded.",
+        "The CSV carries a single instrument-time total per flight with no Actual/Simulated split — all instrument time is shown under Instrument Simulated and Instrument Actual is 0:00. Cross-check the physical logbook for the split.",
     ] + notes_log
     for n_idx, note_txt in enumerate(notes_entries, 3):
         nc = ws_notes.cell(row=n_idx, column=1, value=f"• {note_txt}")
@@ -1324,7 +1635,7 @@ def build_dgca_workbook(csv_buffer) -> tuple[bytes, dict]:
 
 def render_logbook_app():
     st.subheader("📄 FlightLogger CSV to Indian DGCA Logbook Converter")
-    st.markdown("Upload a FlightLogger logbook CSV to generate a formatted **PDF (.pdf)** logbook via LibreOffice.")
+    st.markdown("Upload a FlightLogger logbook CSV to generate a formatted logbook as **Excel (.xlsx)** and as a **PDF (.pdf)** via LibreOffice.")
     st.markdown("---")
 
     with st.expander("ℹ️ How to export your CSV from FlightLogger", expanded=True):
@@ -1366,6 +1677,14 @@ def render_logbook_app():
                 )
             else:
                 st.error(pdf_err)
+
+            st.download_button(
+                "📥 Download Logbook (.xlsx)",
+                data=xlsx_bytes,
+                file_name="dgca_logbook.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+            )
         except Exception as exc:
             st.error(f"Conversion error: {exc}")
 
